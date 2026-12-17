@@ -8,6 +8,7 @@ import {
 	literalKeyFromEvent,
 	normalizeHotkey,
 } from "./keys";
+import { moveVerticallyUnstuck } from "./vertical";
 
 // Regex constants for consistent pattern matching
 const WORD_CHAR_REGEX = /[\p{L}\p{N}_]/u;
@@ -574,7 +575,10 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		if (currentSelectionStart) {
 			const anchorOffset = editor.posToOffset(currentSelectionStart);
 			newSelection = EditorSelection.create([
-				EditorSelection.range(anchorOffset, newRange.head, newRange.assoc)
+				// Third arg of range() is goalColumn, not assoc. Passing assoc (+/-1)
+				// here stored a bogus goal column of -1, so a following next/previous
+				// line jumped to the line's left edge instead of keeping the column.
+				EditorSelection.range(anchorOffset, newRange.head)
 			]);
 		} else {
 			newSelection = EditorSelection.create([
@@ -607,8 +611,11 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		// moveToLineBoundary / forward-char / backward-char / word moves.
 		const eventName = forward ? "emacs.moveDown" : "emacs.moveUp";
 		const selection = view.state.selection.main;
-		const headCursor = EditorSelection.cursor(selection.head, selection.assoc);
-		const newRange = view.moveVertically(headCursor, forward);
+		// Carry the goal column in and out so repeated vertical moves keep
+		// their horizontal position memory (CM6 stores it on the range). The helper
+		// also escapes the soft-wrap-boundary stall where moveVertically returns the
+		// starting position (set-mark then repeated next-line from column 0).
+		const newRange = moveVerticallyUnstuck(view, selection, forward);
 
 		if (this.disableSelectionWhenPossible) {
 			this.disableSelection(editor);
@@ -620,11 +627,11 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		if (currentSelectionStart) {
 			const anchorOffset = editor.posToOffset(currentSelectionStart);
 			newSelection = EditorSelection.create([
-				EditorSelection.range(anchorOffset, newRange.head, newRange.assoc)
+				EditorSelection.range(anchorOffset, newRange.head, newRange.goalColumn)
 			]);
 		} else {
 			newSelection = EditorSelection.create([
-				EditorSelection.cursor(newRange.head, newRange.assoc)
+				EditorSelection.cursor(newRange.head, newRange.assoc, undefined, newRange.goalColumn)
 			]);
 		}
 
