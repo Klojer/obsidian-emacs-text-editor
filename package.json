@@ -8,6 +8,8 @@
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
 		"test": "esbuild tests/keys.test.ts --bundle --platform=node --format=cjs --outfile=.test-build/keys.test.cjs && node .test-build/keys.test.cjs && esbuild tests/key-repeat.test.ts --bundle --platform=node --format=cjs --alias:obsidian=./tests/obsidian-mock.ts --outfile=.test-build/key-repeat.test.cjs && node .test-build/key-repeat.test.cjs",
 		"bench": "esbuild tests/rebuild.bench.ts --bundle --platform=node --format=cjs --outfile=.test-build/rebuild.bench.cjs && node .test-build/rebuild.bench.cjs",
+		"test:vertical": "esbuild tests/vertical.test.ts --bundle --platform=node --format=cjs --outfile=.test-build/vertical.test.cjs && node .test-build/vertical.test.cjs && esbuild tests/vertical-navigation.test.ts --bundle --platform=node --format=cjs --alias:obsidian=./tests/obsidian-mock.ts --outfile=.test-build/vertical-navigation.test.cjs && node .test-build/vertical-navigation.test.cjs",
+		"posttest": "npm run test:vertical",
 		"version": "node version-bump.mjs && git add manifest.json versions.json"
 	},
 	"keywords": [],
