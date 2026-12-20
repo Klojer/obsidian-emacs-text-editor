@@ -94,7 +94,8 @@ export default class EmacsTextEditorPlugin extends Plugin {
 	private markPosition: EditorPosition | undefined;
 	disableSelectionWhenPossible = false;
 
-	private currentRepeatTimeouts: Map<string, { timeoutId: number; intervalId?: number }> = new Map();
+	private currentRepeatTimeouts: Map<string, { timeoutId: number; intervalId?: number; win: Window }> = new Map();
+	private hookedWindows: WeakSet<Window> = new WeakSet();
 	private cachedPluginCommandIds: string[] | null = null;
 
 	// async so can wait for settings before full init
@@ -104,40 +105,18 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		await this.loadSettings();
 		this.addSettingTab(new EmacsKeyRepeatSettingTab(this.app, this));
 
-		// DOM so timer events + residual listeners cleared if unload plugin
-		this.registerDomEvent(document, "keydown", (e) => {
-			if (isEventInterruptSelection(e)) {
-				this.disableSelectionWhenPossible = true;
-				this.markPosition = undefined;
-			}
-
-			if (this.settings.enableKeyRepeat) {
-				this.handleKeyRepeat(e);
-			}
+		// Pop-out windows have their own document/window, so the key, repeat-stop and
+		// mark-cancel listeners must be attached to every window, not just the main one.
+		this.hookWindow(window);
+		this.app.workspace.onLayoutReady(() => {
+			this.app.workspace.iterateAllLeaves((leaf) => {
+				const win = leaf.view.containerEl?.ownerDocument?.defaultView;
+				if (win) this.hookWindow(win);
+			});
 		});
-
-		// macOS: Option (Alt) chords arrive composed into glyphs (Alt+F ->
-		// "ƒ"), so Obsidian's hotkey matcher never fires the plugin's Alt
-		// bindings and the glyph gets inserted instead. Rescue those events
-		// by matching the physical key. Registered after the key-repeat
-		// handler so repeatable chords are handled (and cancelled) there
-		// first.
-		this.registerDomEvent(document, "keydown", (e) => {
-			this.handleComposedKeyRescue(e);
-		});
-
-		// Things that stop repeat
-
-		// stop holding a key down
-		this.registerDomEvent(document, "keyup", () => {
-			this.stopAllKeyRepeats();
-		});
-
-		// change window focus
-		this.registerDomEvent(window, "blur", () => {
-			this.stopAllKeyRepeats();
-		});
-
+		this.registerEvent(this.app.workspace.on("window-open", (_workspaceWindow, win) => {
+			this.hookWindow(win);
+		}));
 		// defocus current editor
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
 			this.stopAllKeyRepeats();
@@ -145,12 +124,6 @@ export default class EmacsTextEditorPlugin extends Plugin {
 			// changing — unlike bindings, which rebuild per keystroke).
 			this.cachedPluginCommandIds = null;
 		}));
-
-		// Mouse click cancels mark mode (same as keyboard-quit)
-		this.registerDomEvent(document, "mousedown", () => {
-			this.markPosition = undefined;
-			this.disableSelectionWhenPossible = false;
-		});
 
 		this.addCommand({
 			id: "forward-char",
@@ -337,7 +310,9 @@ export default class EmacsTextEditorPlugin extends Plugin {
 			name: "Yank",
 			hotkeys: DEFAULT_COMMAND_HOTKEYS['yank'],
 			editorCallback: async (editor: Editor, _: MarkdownView | MarkdownFileInfo) => {
-				const clipboardContent = await navigator.clipboard.readText();
+				// activeWindow, not the main window: navigator.clipboard rejects ("Document is not
+				// focused") when called on a window other than the focused one, e.g. a pop-out.
+				const clipboardContent = await activeWindow.navigator.clipboard.readText();
 				const cursor = editor.getCursor();
 
 				if (!this.getCurrentSelectionStart(editor)) {
@@ -351,7 +326,7 @@ export default class EmacsTextEditorPlugin extends Plugin {
 					cursor.line,
 					cursor.ch + clipboardContent.length,
 				);
-				document.dispatchEvent(new ClipboardEvent("paste"));
+				activeDocument.dispatchEvent(new ClipboardEvent("paste"));
 			},
 		});
 
@@ -663,8 +638,11 @@ export default class EmacsTextEditorPlugin extends Plugin {
 			}
 
 			// Following delay after 1st key movement, do repeated key movements at intervals
-			const timeoutId = window.setTimeout(() => {
-				const intervalId = window.setInterval(() => {
+			// Use the window the key was pressed in: timers in a background/hidden main window
+			// are throttled, and clear*() must be called on the same window as set*().
+			const win = (keyEvent.view as Window | null) ?? window;
+			const timeoutId = win.setTimeout(() => {
+				const intervalId = win.setInterval(() => {
 					if (this.isInActiveEditor() && this.currentRepeatTimeouts.has(keyId)) {
 						// Still in editor and still repeating
 						try {
@@ -684,7 +662,7 @@ export default class EmacsTextEditorPlugin extends Plugin {
 				}
 			}, this.settings.keyRepeatDelay);
 
-			this.currentRepeatTimeouts.set(keyId, { timeoutId });
+			this.currentRepeatTimeouts.set(keyId, { timeoutId, win });
 		}
 	}
 
@@ -782,7 +760,8 @@ export default class EmacsTextEditorPlugin extends Plugin {
 
 		// The keystroke must actually go to the note editor, not to a modal
 		// or some other pane's input.
-		if (!(e.target instanceof Element) || !e.target.closest(".cm-editor")) {
+		const target = e.target as Element | null;
+		if (typeof target?.closest !== "function" || !target.closest(".cm-editor")) {
 			return;
 		}
 
@@ -811,6 +790,52 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		return result;
 	}
 
+	hookWindow(win: Window) {
+		if (this.hookedWindows.has(win)) return;
+		this.hookedWindows.add(win);
+		const doc = win.document;
+
+		// DOM so timer events + residual listeners cleared if unload plugin
+		this.registerDomEvent(doc, "keydown", (e) => {
+			if (isEventInterruptSelection(e)) {
+				this.disableSelectionWhenPossible = true;
+				this.markPosition = undefined;
+			}
+
+			if (this.settings.enableKeyRepeat) {
+				this.handleKeyRepeat(e);
+			}
+		});
+
+		// macOS: Option (Alt) chords arrive composed into glyphs (Alt+F ->
+		// "ƒ"), so Obsidian's hotkey matcher never fires the plugin's Alt
+		// bindings and the glyph gets inserted instead. Rescue those events
+		// by matching the physical key. Registered after the key-repeat
+		// handler so repeatable chords are handled (and cancelled) there
+		// first.
+		this.registerDomEvent(doc, "keydown", (e) => {
+			this.handleComposedKeyRescue(e);
+		});
+
+		// Things that stop repeat
+
+		// stop holding a key down
+		this.registerDomEvent(doc, "keyup", () => {
+			this.stopAllKeyRepeats();
+		});
+
+		// change window focus
+		this.registerDomEvent(win, "blur", () => {
+			this.stopAllKeyRepeats();
+		});
+
+		// Mouse click cancels mark mode (same as keyboard-quit)
+		this.registerDomEvent(doc, "mousedown", () => {
+			this.markPosition = undefined;
+			this.disableSelectionWhenPossible = false;
+		});
+	}
+
 	// This plugin's command ids from the app-wide command registry.
 	// Cached because the registry scan is O(all commands in the app)
 	// (~163-169µs/keystroke measured, tests/rebuild.bench.ts). The
@@ -834,19 +859,19 @@ export default class EmacsTextEditorPlugin extends Plugin {
 		const timeout = this.currentRepeatTimeouts.get(keyId);
 		if (timeout) {
 			if (timeout.timeoutId) {
-				clearTimeout(timeout.timeoutId);
+				timeout.win.clearTimeout(timeout.timeoutId);
 			}
 			if (timeout.intervalId) {
-				clearInterval(timeout.intervalId);
+				timeout.win.clearInterval(timeout.intervalId);
 			}
 			this.currentRepeatTimeouts.delete(keyId);
 		}
 	}
 
 	stopAllKeyRepeats() {
-		this.currentRepeatTimeouts.forEach(({ timeoutId, intervalId }) => {
-			if (timeoutId) clearTimeout(timeoutId);
-			if (intervalId) clearInterval(intervalId);
+		this.currentRepeatTimeouts.forEach(({ timeoutId, intervalId, win }) => {
+			if (timeoutId) win.clearTimeout(timeoutId);
+			if (intervalId) win.clearInterval(intervalId);
 		});
 		this.currentRepeatTimeouts.clear();
 	}
@@ -1058,13 +1083,13 @@ export default class EmacsTextEditorPlugin extends Plugin {
 			return;
 		}
 
-		navigator.clipboard.writeText(editor.getSelection());
+		void activeWindow.navigator.clipboard.writeText(editor.getSelection());
 
 		if (mode == CopyCut.Copy) {
-			document.dispatchEvent(new ClipboardEvent("copy"));
+			activeDocument.dispatchEvent(new ClipboardEvent("copy"));
 		} else if (mode == CopyCut.Cut) {
 			this.deleteSelectionWithAnnotation(editor, userEventName, view);
-			document.dispatchEvent(new ClipboardEvent("cut"));
+			activeDocument.dispatchEvent(new ClipboardEvent("cut"));
 		}
 
 		this.disableSelection(editor);
