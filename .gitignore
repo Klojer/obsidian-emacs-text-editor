@@ -36,3 +36,6 @@ data.json
 
 # Test build artifacts
 .test-build
+
+# Mise config file
+mise.toml
